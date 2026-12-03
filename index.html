@@ -143,6 +143,8 @@ input[type=checkbox]{width:24px;height:24px;accent-color:var(--red)}
     <label>Chem slide style</label>
     <div class="seg" data-key="style"><button data-v="explain">Explain it</button><button data-v="answers">Just answers</button></div>
   </div>
+  <label>Camera</label>
+  <div class="seg" data-key="hold"><button data-v="stand">On a stand</button><button data-v="hand">In my hand</button></div>
   <label>Model</label>
   <div class="seg" data-key="model"><button data-v="claude-haiku-5-5">Haiku · fast</button><button data-v="claude-sonnet-5-5">Sonnet · better at math</button></div>
   <label for="zoom">Zoom in on the center: <span id="zoomV">1.0×</span></label>
@@ -172,6 +174,11 @@ const BIG_CHANGE = 0.04;      // 4% changed = new slide right away (cancels a ru
 const REFRESH_EVERY = 10000;  // double-check the screen every 10 s anyway
 const SAME_COOLDOWN = 5000;   // after "same slide", wait 5 s before asking again
 const SEND_SIZE = 768;        // longest side (px) of the image sent to Claude
+// Handheld mode: shaking looks like a new slide to pixel checks, so instead it asks
+// on a timer (Claude says SAME if nothing's new) and sends the sharpest recent frame.
+const HAND_EVERY = 3000;      // ms after the last answer before asking again
+const HAND_GATHER = 600;      // ms of frames to pick the sharpest one from
+const SCENE_CHANGE = 40;      // pointed at something completely different = answer right away
 // =============================================================================================
 
 const $ = id => document.getElementById(id);
@@ -180,7 +187,7 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem('lx.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem('lx.' + k, JSON.stringify(v)); } catch {} }
 };
-const S = Object.assign({ mode: 'chem', style: 'explain', model: 'claude-haiku-5-5',
+const S = Object.assign({ mode: 'chem', style: 'explain', model: 'claude-haiku-5-5', hold: 'stand',
   zoom: 1, cut: 0, awake: true }, store.get('settings', {}));
 delete S.spidey;
 let apiKey = store.get('key', '');
@@ -189,10 +196,15 @@ let history = store.get('history', []);
 let stream = null, facing = 'environment', running = false, paused = false, status = 'paused';
 let prevThumb = null, lastSentThumb = null, lastRequest = 0, cooldownUntil = 0, waitUntil = 0;
 let inflight = null, lastTopic = '(none yet)', lastShown = null, wakeLock = null;
+let best = null, lastSentCoarse = null, lastDone = 0, movingSince = 0, hinted = false;
 
 // ---------- prompts ----------
 const IGNORE = `The screen may also show a video call: people's faces, names, chat messages, buttons,
 browser tabs and other windows. Ignore all of that. Only look at the chemistry slide.`;
+const hand = () => S.hold === 'hand' ? `
+The phone is handheld, so the photo may be a little blurry, tilted or cut off at the edges.
+Read it as best you can.
+` : '';
 const TAIL = last => `
 If the screen shows no chemistry slide at all, reply with exactly: NO_QUESTION
 The topic you covered last time was: "${last}"
@@ -203,7 +215,7 @@ function buildPrompt() {
 Identify the main thing in this image and explain it in 2 to 3 short sentences:
 what it is, and one interesting thing about how it works or why it matters.
 Plain language. No intro, no markdown.
-Reply in exactly this format:
+${hand()}Reply in exactly this format:
 TOPIC: <what it is, in under 8 words>
 ANSWER: <your explanation>
 
@@ -219,7 +231,7 @@ Answer the question on the slide the way a student would say it out loud to frie
 - If the slide has more than one question, answer each one like that, in order.
 - Say numbers, equations and units the way you'd say them out loud.
 - No lists, no markdown, no symbols, no filler, and don't start with "The answer is".
-Reply in exactly this format:
+${hand()}Reply in exactly this format:
 TOPIC: <the question, in under 12 words>
 ANSWER: <what you'd say out loud>
 
@@ -242,7 +254,7 @@ would explain it out loud to friends:
 - Plain everyday words and contractions. Use the slide's terms, but say what they mean.
 - Say numbers, equations and units the way you'd say them out loud.
 - No lists, no markdown, no symbols, no filler, and don't start with "The answer is".
-Reply in exactly this format:
+${hand()}Reply in exactly this format:
 TOPIC: <the question or main idea, in under 12 words>
 ANSWER: <what you'd say out loud>
 
@@ -261,7 +273,7 @@ function render(topic, answer, dim) {
   $('answer').classList.toggle('dim', !!dim);
 }
 function idleText() { return S.mode === 'chem' ? 'Point the camera at a slide…' : 'Point the camera at something…'; }
-function toast(msg) { const t = $('toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('on'), 1800); }
+function toast(msg, ms) { const t = $('toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('on'), ms || 1800); }
 
 // ---------- reply parsing ----------
 const SPECIALS = ['SAME', 'NO_QUESTION'];
@@ -319,6 +331,27 @@ function changedFraction(a, b) {   // share of pixels that clearly changed (catc
   let n = 0; for (let i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > 25) n++;
   return n / a.length;
 }
+const bestCv = document.createElement('canvas');
+const sharpCv = document.createElement('canvas'); sharpCv.width = 320; sharpCv.height = 180;
+const sharpCtx = sharpCv.getContext('2d', { willReadFrequently: true });
+function sharpness() {   // edge energy: blurry frames score low
+  const r = region();
+  sharpCtx.drawImage(video, r.sx, r.sy, r.sw, r.sh, 0, 0, 320, 180);
+  const d = sharpCtx.getImageData(0, 0, 320, 180).data; let e = 0;
+  for (let i = 4; i < d.length; i += 4) { const k = d[i + 1] - d[i - 3]; e += k * k; }
+  return e;
+}
+function coarse(t) {     // 32x18 averages: ignores small details, sees big scene changes
+  const o = new Float32Array(32 * 18);
+  for (let y = 0; y < 72; y++) for (let x = 0; x < 128; x++) o[(y >> 2) * 32 + (x >> 2)] += t[y * 128 + x] / 16;
+  return o;
+}
+function meanDiff(a, b) { let s = 0; for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]); return s / a.length; }
+function keepFrame() {   // copy the current view into bestCv at send size
+  const r = region(), k = Math.min(1, SEND_SIZE / Math.max(r.sw, r.sh));
+  bestCv.width = Math.round(r.sw * k); bestCv.height = Math.round(r.sh * k);
+  bestCv.getContext('2d').drawImage(video, r.sx, r.sy, r.sw, r.sh, 0, 0, bestCv.width, bestCv.height);
+}
 function grabJpeg() {
   const r = region(), k = Math.min(1, SEND_SIZE / Math.max(r.sw, r.sh));
   sendCv.width = Math.round(r.sw * k); sendCv.height = Math.round(r.sh * k);
@@ -358,19 +391,19 @@ async function callClaude(b64, prompt, signal, onText) {
   return text;
 }
 
-async function send(thumb, now) {
+async function send(thumb, now, b64) {
   lastSentThumb = thumb; lastRequest = now;
   const ctl = new AbortController(); inflight = ctl;
   setStatus('thinking');
   let failed = false;
   try {
-    const text = await callClaude(grabJpeg(), buildPrompt(), ctl.signal, t => { if (inflight === ctl) showPartial(t); });
+    const text = await callClaude(b64 || grabJpeg(), buildPrompt(), ctl.signal, t => { if (inflight === ctl) showPartial(t); });
     if (inflight === ctl) finish(text);
   } catch (e) {
     if (inflight !== ctl || e?.name === 'AbortError') return;
     failed = true; handleError(e);
   } finally {
-    if (inflight === ctl) { inflight = null; if (!failed) setStatus(paused ? 'paused' : 'live'); }
+    if (inflight === ctl) { inflight = null; lastDone = Date.now(); if (!failed) setStatus(paused ? 'paused' : 'live'); }
   }
 }
 function handleError(e) {
@@ -386,7 +419,7 @@ function handleError(e) {
   } else {
     waitUntil = Date.now() + 5000; setStatus('error', 'NO CONNECTION');
   }
-  lastSentThumb = null;   // make sure it retries this view
+  lastSentThumb = null; lastSentCoarse = null;   // make sure it retries this view
 }
 
 // ---------- the loop (same logic as run() on the Pi) ----------
@@ -402,17 +435,53 @@ function tick() {
   const changed = diff > CHANGE_FRACTION, big = diff > BIG_CHANGE;
   const refresh = !inflight && now - lastRequest >= REFRESH_EVERY;
 
-  if (!steady && !refresh) { if (changed && !inflight) setStatus('moving'); return; }
+  if (!steady && !refresh) {
+    if (changed && !inflight) setStatus('moving');
+    if (!movingSince) movingSince = now;
+    if (now - movingSince > 6000) shakyHint();
+    return;
+  }
+  movingSince = 0;
   if (!inflight && status === 'moving') setStatus('live');
   const newView = steady && changed && (big || now >= cooldownUntil);
 
   if (inflight) {   // cancel-and-replace: a new slide beats a stale answer
-    if (steady && big) { inflight.abort(); inflight = null; send(thumb, now); }
+    if (steady && big) {
+      inflight.abort(); inflight = null; send(thumb, now);
+      cancels = cancels.filter(t => now - t < 15000).concat(now);   // lots of cancels = shaky hand
+      if (cancels.length >= 3) shakyHint();
+    }
     return;
   }
   if ((newView || refresh) && now - lastRequest >= MIN_GAP) send(thumb, now);
 }
-setInterval(tick, CHECK_EVERY);
+// ---------- handheld loop ----------
+function handTick() {
+  if (!running || paused || document.hidden || video.readyState < 2 || !video.videoWidth) { best = null; return; }
+  const now = Date.now();
+  if (now < waitUntil) return;
+  if (status === 'error' || status === 'moving') setStatus(inflight ? 'thinking' : 'live');
+  const co = coarse(makeThumb()), sh = sharpness();
+  if (!best || meanDiff(co, best.co) > SCENE_CHANGE) best = { sh: -1, co, since: now };   // new scene: start over
+  if (sh > best.sh) { best.sh = sh; best.co = co; keepFrame(); }                       // keep the sharpest frame
+  const gathered = now - best.since >= HAND_GATHER;
+  const newScene = !lastSentCoarse || meanDiff(co, lastSentCoarse) > SCENE_CHANGE;
+  if (inflight) {   // only a completely different view cancels a running answer
+    if (newScene && gathered) { inflight.abort(); inflight = null; sendBest(now); }
+    return;
+  }
+  if (gathered && (newScene ? now - lastRequest >= 1500 : now - lastDone >= HAND_EVERY)) sendBest(now);
+}
+function sendBest(now) {
+  lastSentCoarse = best.co;
+  const b64 = bestCv.toDataURL('image/jpeg', 0.85).split(',')[1];
+  best = null;
+  send(null, now, b64);
+}
+let cancels = [];
+function shakyHint() { if (hinted || S.hold === 'hand') return; hinted = true; toast('Camera shaky? Pick "In my hand" in Settings', 5000); }
+let tickN = 0;
+setInterval(() => { tickN++; if (S.hold === 'hand') handTick(); else if (tickN % 2 === 0) tick(); }, CHECK_EVERY / 2);
 
 // ---------- camera ----------
 async function startCam() {
@@ -453,13 +522,13 @@ function setPaused(p) {
   $('pauseLbl').textContent = p ? 'Resume' : 'Pause';
   $('pauseIcon').innerHTML = p ? '<path d="M7 5l12 7-12 7z"/>' : '<path d="M8 5v14M16 5v14"/>';
   if (p) { if (inflight) { inflight.abort(); inflight = null; } setStatus('paused'); }
-  else { prevThumb = null; lastSentThumb = null; waitUntil = 0; setStatus('live'); }
+  else { prevThumb = null; lastSentThumb = null; lastSentCoarse = null; best = null; lastDone = 0; waitUntil = 0; setStatus('live'); }
 }
 $('pauseBtn').onclick = () => running && setPaused(!paused);
 cam.onclick = () => running && setPaused(!paused);
 $('flipBtn').onclick = async () => {
   facing = facing === 'environment' ? 'user' : 'environment';
-  try { await startCam(); lastSentThumb = null; toast(facing === 'user' ? 'Front camera' : 'Back camera'); }
+  try { await startCam(); lastSentThumb = null; lastSentCoarse = null; best = null; toast(facing === 'user' ? 'Front camera' : 'Back camera'); }
   catch { toast('Couldn\'t switch cameras'); }
 };
 
@@ -469,12 +538,13 @@ function applySettings(resetTopic) {
   document.documentElement.style.setProperty('--cut', S.cut + '%');
   $('zoomV').textContent = S.zoom.toFixed(1) + '×'; $('cutV').textContent = S.cut + '%';
   $('modeLabel').textContent = (S.mode === 'chem' ? (S.style === 'answers' ? 'Chem · answers' : 'Chem slides') : 'Anything')
- + (S.model.includes('sonnet') ? ' · Sonnet' : '');
+ + (S.hold === 'hand' ? ' · Handheld' : '') + (S.model.includes('sonnet') ? ' · Sonnet' : '');
   $('styleWrap').hidden = S.mode !== 'chem';
   document.querySelectorAll('.seg').forEach(seg => seg.querySelectorAll('button').forEach(b =>
     b.setAttribute('aria-pressed', String(S[seg.dataset.key] === b.dataset.v))));
   if (resetTopic) {
     lastTopic = '(none yet)'; lastShown = null; lastSentThumb = null; cooldownUntil = 0;
+    best = null; lastSentCoarse = null; lastDone = 0; movingSince = 0;
     if (inflight) { inflight.abort(); inflight = null; if (!paused) setStatus('live'); }
     render('', idleText(), true);
   }
@@ -530,4 +600,3 @@ applySettings(); render('', idleText(), true); setStatus('paused', 'READY');
 </script>
 </body>
 </html>
-
