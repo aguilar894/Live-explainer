@@ -1,0 +1,651 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Explainer">
+<meta name="theme-color" content="#0b0b0c">
+<title>Live Explainer</title>
+<style>
+/* Live Explainer — phone version of David's Raspberry Pi device.
+   Same loop as explainer.py: check the view every 0.5 s, wait until it holds
+   still, send a snapshot only when it changed, stream the answer word by word. */
+:root{--bg:#0b0b0c;--panel:#151517;--line:#2a2a2e;--ink:#f3f3f1;--mute:#a3a3a8;--red:#ff4b3e;
+  --live:#3ddc84;--move:#ffd23f;--think:#5aa9ff;--z:1;--ar:1.7778;--cut:0%}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);
+  font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;overflow:hidden}
+button,input,select{font:inherit;color:inherit}
+#app{height:100dvh;display:grid;grid-template-rows:auto auto 1fr auto;
+  padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left)}
+.top{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px}
+.pill{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:99px;
+  background:#1d1d20;font-weight:700;font-size:14px;letter-spacing:.02em}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--mute)}
+.pill[data-s=live] .dot{background:var(--live);box-shadow:0 0 0 4px #3ddc8433}
+.pill[data-s=moving] .dot{background:var(--move)}
+.pill[data-s=thinking] .dot{background:var(--think);animation:pulse 1s infinite}
+.pill[data-s=error] .dot{background:var(--red)}
+@keyframes pulse{50%{opacity:.3}}
+@media (prefers-reduced-motion:reduce){.pill .dot{animation:none!important}}
+.mode{color:var(--mute);font-size:14px;text-align:right}
+.stage{display:flex;justify-content:center;padding:0 14px}
+.cam{position:relative;overflow:hidden;background:#000;border-radius:14px;
+  aspect-ratio:var(--ar);width:min(100%,calc(46dvh * var(--ar)))}
+.cam video{position:absolute;inset:0;width:100%;height:100%;object-fit:fill;
+  transform:scale(var(--z));transform-origin:center}
+.shade{position:absolute;top:0;right:0;bottom:0;width:var(--cut);
+  background:repeating-linear-gradient(135deg,#000c 0 8px,#000a 8px 16px);border-left:2px dashed #fff6}
+.paused-tag{position:absolute;inset:0;display:none;place-items:center;background:#0008;
+  font-weight:800;font-size:22px}
+.cam.paused .paused-tag{display:grid}
+.panel{overflow-y:auto;padding:16px 18px 20px;-webkit-overflow-scrolling:touch}
+.topic{color:var(--mute);font-size:14px;font-weight:600;margin-bottom:6px;min-height:1.2em}
+.answer{font-size:clamp(20px,5.4vw,26px);line-height:1.42;white-space:pre-wrap;overflow-wrap:anywhere}
+.answer.dim{color:var(--mute)}
+.bar{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;border-top:1px solid var(--line);
+  background:#0f0f11;padding:8px 10px calc(8px + env(safe-area-inset-bottom))}
+.bar button{min-height:52px;border:0;border-radius:12px;background:transparent;display:flex;
+  flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:12px;color:var(--mute)}
+.bar button:active{background:#1d1d20}
+.bar svg{width:22px;height:22px;stroke:var(--ink);fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+button:focus-visible,input:focus-visible{outline:2px solid var(--think);outline-offset:2px}
+/* landscape phone: camera left, text right */
+@media (orientation:landscape) and (max-height:560px){
+  #app{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);grid-template-rows:auto 1fr auto}
+  .top{grid-column:1/3}.stage{grid-row:2;align-items:center}
+  .cam{width:min(100%,calc(70dvh * var(--ar)))}
+  .panel{grid-row:2;grid-column:2}.bar{grid-column:1/3}}
+/* overlays */
+.overlay{position:fixed;inset:0;z-index:20;background:var(--bg);display:grid;place-items:center;
+  padding:24px max(20px,env(safe-area-inset-left))}
+.card{width:min(100%,420px)}
+.card h1{font-size:34px;line-height:1.05;margin:0 0 8px}
+.card p{color:var(--mute);margin:0 0 18px}
+label{display:block;font-weight:600;font-size:14px;margin:14px 0 6px}
+input[type=password],input[type=text],select{width:100%;font-size:16px;padding:13px 14px;border-radius:12px;
+  border:1px solid var(--line);background:var(--panel)}
+.big{width:100%;min-height:54px;margin-top:18px;border:0;border-radius:14px;background:var(--red);
+  color:#fff;font-weight:800;font-size:18px}
+.small{font-size:13px;color:var(--mute);margin-top:12px}
+.err{color:#ff8a80;font-size:14px;margin-top:12px;min-height:1em}
+.back{position:fixed;inset:0;background:#0009;z-index:30}
+.sheet{position:fixed;left:0;right:0;bottom:0;z-index:31;max-height:86dvh;overflow-y:auto;
+  background:var(--panel);border-radius:20px 20px 0 0;padding:18px 18px calc(18px + env(safe-area-inset-bottom))}
+.sheet h2{font-size:20px;margin:0}
+.head{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px}
+.done{min-height:44px;padding:0 16px;border:0;border-radius:10px;background:#26262a;font-weight:700}
+.seg{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:4px;background:#0e0e10;padding:4px;border-radius:12px}
+.seg button{min-height:44px;border:0;border-radius:9px;background:transparent;color:var(--mute);font-weight:600;font-size:14px}
+.seg button[aria-pressed=true]{background:#2c2c31;color:var(--ink)}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:48px}
+.row span small{display:block;color:var(--mute);font-weight:400;font-size:13px}
+input[type=range]{width:100%;accent-color:var(--red);height:32px}
+input[type=checkbox]{width:24px;height:24px;accent-color:var(--red)}
+.hist{list-style:none;margin:10px 0 0;padding:0}
+.hist li{border-top:1px solid var(--line);padding:12px 0}
+.hist time{color:var(--mute);font-size:13px}
+.hist b{display:block;font-size:15px}
+.acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.acts button{flex:1;min-height:44px;border:0;border-radius:10px;background:#26262a;font-weight:600}
+.toast{position:fixed;left:50%;bottom:110px;transform:translateX(-50%);z-index:40;background:#2c2c31;
+  padding:10px 16px;border-radius:99px;font-size:14px;opacity:0;transition:opacity .2s;pointer-events:none}
+.toast.on{opacity:1}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="top">
+    <div class="pill" id="status" data-s="paused"><span class="dot"></span><span id="statusText">Starting</span></div>
+    <div class="mode" id="modeLabel"></div>
+  </div>
+  <div class="stage">
+    <div class="cam" id="cam">
+      <video id="video" playsinline muted autoplay></video>
+      <div class="shade" id="shade"></div>
+      <div class="paused-tag">Paused · tap to resume</div>
+    </div>
+  </div>
+  <section class="panel" aria-live="polite">
+    <div class="topic" id="topic"></div>
+    <div class="answer dim" id="answer">Point the camera at a slide…</div>
+  </section>
+  <nav class="bar">
+    <button id="pauseBtn"><svg viewBox="0 0 24 24" id="pauseIcon"><path d="M8 5v14M16 5v14"/></svg><span id="pauseLbl">Pause</span></button>
+    <button id="flipBtn"><svg viewBox="0 0 24 24"><path d="M4 8h13l-3-3M20 16H7l3 3"/></svg>Flip</button>
+    <button id="histBtn"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>History</button>
+    <button id="setBtn"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>Settings</button>
+  </nav>
+</div>
+
+<div class="overlay" id="start">
+  <div class="card">
+    <h1>Live Explainer</h1>
+    <p>Point your phone at a slide or anything else. Every time the view changes and holds still, Claude explains it here.</p>
+    <label for="keyIn">Claude API key</label>
+    <input id="keyIn" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="sk-ant-…">
+    <div class="small">Same key as your Pi. It's saved only on this phone.</div>
+    <button class="big" id="goBtn">Start camera</button>
+    <div class="err" id="startErr"></div>
+  </div>
+</div>
+
+<div class="back" id="back" hidden></div>
+<div class="sheet" id="settings" hidden role="dialog" aria-label="Settings">
+  <div class="head"><h2>Settings</h2><button class="done" data-close>Done</button></div>
+  <label>What it looks at</label>
+  <div class="seg" data-key="mode"><button data-v="chem">Chem slides</button><button data-v="any">Anything</button></div>
+  <div id="styleWrap">
+    <label>Chem slide style</label>
+    <div class="seg" data-key="style"><button data-v="explain">Explain it</button><button data-v="answers">Just answers</button></div>
+  </div>
+  <label>Camera</label>
+  <div class="seg" data-key="hold"><button data-v="stand">On a stand</button><button data-v="hand">In my hand</button></div>
+  <label>Model</label>
+  <div class="seg" data-key="model"><button data-v="claude-haiku-5-5">Haiku · fast</button><button data-v="claude-sonnet-5-5">Sonnet · better at math</button></div>
+  <div id="lensWrap" hidden>
+    <label for="lens">Lens</label>
+    <select id="lens"></select>
+    <div class="small">Telephoto zooms in optically, so the slide stays sharp from farther away.</div>
+  </div>
+  <div id="hwWrap" hidden>
+    <label for="hwZoom">Camera zoom: <span id="hwZoomV">1.0×</span></label>
+    <input type="range" id="hwZoom">
+    <div class="small">Real camera zoom, like the Camera app.</div>
+  </div>
+  <label for="zoom">Crop to the center: <span id="zoomV">1.0×</span></label>
+  <input type="range" id="zoom" min="1" max="3" step="0.1">
+  <label for="cut">Cut off the right side: <span id="cutV">0%</span></label>
+  <input type="range" id="cut" min="0" max="40" step="5">
+  <div class="small">Use this to hide video-call faces. The striped part is never sent.</div>
+  <div class="row"><span>Keep screen awake</span><input type="checkbox" id="awake"></div>
+  <label for="keyIn2">API key</label>
+  <input id="keyIn2" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+</div>
+<div class="sheet" id="history" hidden role="dialog" aria-label="History">
+  <div class="head"><h2>History</h2><button class="done" data-close>Done</button></div>
+  <div class="acts"><button id="copyAll">Copy all</button><button id="dlAll">Download</button><button id="clrAll">Clear</button></div>
+  <ul class="hist" id="histList"></ul>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+{
+// ===================== SETTINGS (same numbers as the Pi's explainer.py) =====================
+const CHECK_EVERY = 500;      // ms between checks of the view
+const MIN_GAP = 2000;         // never more than one snapshot every 2 s
+const CHANGE_FRACTION = 0.01; // new view = at least 1% of the picture changed
+const STEADY_FRACTION = 0.10; // "holding still" = less than 10% still changing
+const BIG_CHANGE = 0.04;      // 4% changed = new slide right away (cancels a running request)
+const REFRESH_EVERY = 10000;  // double-check the screen every 10 s anyway
+const SAME_COOLDOWN = 5000;   // after "same slide", wait 5 s before asking again
+const SEND_SIZE = 768;        // longest side (px) of the image sent to Claude
+// Handheld mode: shaking looks like a new slide to pixel checks, so instead it asks
+// on a timer (Claude says SAME if nothing's new) and sends the sharpest recent frame.
+const HAND_EVERY = 3000;      // ms after the last answer before asking again
+const HAND_GATHER = 600;      // ms of frames to pick the sharpest one from
+const SCENE_CHANGE = 40;      // pointed at something completely different = answer right away
+// =============================================================================================
+
+const $ = id => document.getElementById(id);
+const video = $('video'), cam = $('cam');
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('lx.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('lx.' + k, JSON.stringify(v)); } catch {} }
+};
+const S = Object.assign({ mode: 'chem', style: 'explain', model: 'claude-haiku-5-5', hold: 'stand',
+  zoom: 1, cut: 0, awake: true }, store.get('settings', {}));
+delete S.spidey;
+let apiKey = store.get('key', '');
+let history = store.get('history', []);
+
+let stream = null, facing = 'environment', running = false, paused = false, status = 'paused';
+let prevThumb = null, lastSentThumb = null, lastRequest = 0, cooldownUntil = 0, waitUntil = 0;
+let inflight = null, lastTopic = '(none yet)', lastShown = null, wakeLock = null;
+let best = null, lastSentCoarse = null, lastDone = 0, movingSince = 0, hinted = false;
+
+// ---------- prompts ----------
+const IGNORE = `The screen may also show a video call: people's faces, names, chat messages, buttons,
+browser tabs and other windows. Ignore all of that. Only look at the chemistry slide.`;
+const hand = () => S.hold === 'hand' ? `
+The phone is handheld, so the photo may be a little blurry, tilted or cut off at the edges.
+Read it as best you can.
+` : '';
+const TAIL = last => `
+If the screen shows no chemistry slide at all, reply with exactly: NO_QUESTION
+The topic you covered last time was: "${last}"
+If the screen still shows that same slide, reply with exactly: SAME`;
+
+function buildPrompt() {
+  if (S.mode === 'any') return `You are a live explainer looking through a phone camera.
+Identify the main thing in this image and explain it in 2 to 3 short sentences:
+what it is, and one interesting thing about how it works or why it matters.
+Plain language. No intro, no markdown.
+${hand()}Reply in exactly this format:
+TOPIC: <what it is, in under 8 words>
+ANSWER: <your explanation>
+
+Your previous topic was: "${lastTopic}"
+If the main thing is the same as before, reply with exactly: SAME`;
+
+  if (S.style === 'answers') return `The camera is pointed at a computer screen during a study session.
+${IGNORE}
+
+Answer the question on the slide the way a student would say it out loud to friends:
+- Lead with the answer. If it's a number, give it with units. For multiple choice, say the letter and the choice.
+- Then at most one short sentence on why, in plain everyday words.
+- If the slide has more than one question, answer each one like that, in order.
+- Say numbers, equations and units the way you'd say them out loud.
+- No lists, no markdown, no symbols, no filler, and don't start with "The answer is".
+${hand()}Reply in exactly this format:
+TOPIC: <the question, in under 12 words>
+ANSWER: <what you'd say out loud>
+
+Example:
+TOPIC: Osmotic pressure of 0.10 M glucose at 25 C
+ANSWER: It's about 2.4 atmospheres. You just plug into pi equals M R T, so 0.10 times 0.0821 times 298.
+${TAIL(lastTopic)}`;
+
+  return `The camera is pointed at a computer screen showing a chemistry lecture slide.
+${IGNORE}
+
+The slides are mostly conceptual, so show real understanding, said the way a student
+would explain it out loud to friends:
+- If the slide asks a question, lead with the answer (for multiple choice, the letter
+  and the choice), then explain why in 1 to 3 short sentences: the idea behind it and
+  what's actually happening with the molecules, particles, or energy.
+- If the slide doesn't ask anything, explain what's going on in it in 2 to 4 short
+  sentences: the main idea, and what the diagram, graph, or reaction is showing.
+- If there are several questions, answer each one briefly, in order.
+- Plain everyday words and contractions. Use the slide's terms, but say what they mean.
+- Say numbers, equations and units the way you'd say them out loud.
+- No lists, no markdown, no symbols, no filler, and don't start with "The answer is".
+${hand()}Reply in exactly this format:
+TOPIC: <the question or main idea, in under 12 words>
+ANSWER: <what you'd say out loud>
+
+Example:
+TOPIC: Why adding salt raises water's boiling point
+ANSWER: The dissolved salt means fewer water molecules are at the surface ready to escape, so the vapor pressure drops. You have to heat it more before the vapor pressure catches up to the air pressure, and that's the point where it boils.
+${TAIL(lastTopic)}`;
+}
+
+// ---------- status + display ----------
+const LABEL = { live: 'LIVE', moving: 'MOVING', thinking: 'THINKING', paused: 'PAUSED', error: 'ERROR' };
+function setStatus(s, text) { status = s; $('status').dataset.s = s; $('statusText').textContent = text || LABEL[s]; }
+function render(topic, answer, dim) {
+  $('topic').textContent = topic || '';
+  $('answer').textContent = answer;
+  $('answer').classList.toggle('dim', !!dim);
+}
+function idleText() { return S.mode === 'chem' ? 'Point the camera at a slide…' : 'Point the camera at something…'; }
+function toast(msg, ms) { const t = $('toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('on'), ms || 1800); }
+
+// ---------- reply parsing ----------
+const SPECIALS = ['SAME', 'NO_QUESTION'];
+const norm = t => t.trim().replace(/[.!\s"]+$/, '').toUpperCase();
+function split(text) {
+  const a = text.indexOf('ANSWER:');
+  if (a < 0) return { topic: null, answer: null };
+  const t = text.indexOf('TOPIC:');
+  return { topic: t >= 0 && t < a ? text.slice(t + 6, a).trim() : '', answer: text.slice(a + 7).trim() };
+}
+function showPartial(text) {
+  const w = norm(text);
+  if (!w || SPECIALS.some(s => s.startsWith(w))) return;     // might still become SAME / NO_QUESTION
+  const p = split(text);
+  if (p.answer !== null) { if (p.answer) render(p.topic, p.answer); return; }
+  const head = text.trimStart().toUpperCase();
+  if (head.startsWith('TOPIC') || 'TOPIC:'.startsWith(head)) return;   // waiting for ANSWER:
+  render('', text.trim());                                             // model skipped the format
+}
+function finish(text) {
+  const w = norm(text);
+  if (w === 'NO_QUESTION') {
+    render('', S.mode === 'chem' ? 'Waiting for a chemistry slide…' : idleText(), true);
+    cooldownUntil = Date.now() + SAME_COOLDOWN;
+  } else if (w === 'SAME' || !w) {
+    if (lastShown) render(lastShown.topic, lastShown.answer);
+    cooldownUntil = Date.now() + SAME_COOLDOWN;
+  } else {
+    let p = split(text);
+    if (p.answer === null) p = { topic: '', answer: text.trim() };
+    if (p.topic) lastTopic = p.topic;
+    lastShown = p; render(p.topic, p.answer);
+    history.unshift({ t: new Date().toLocaleString(), topic: p.topic, answer: p.answer });
+    history = history.slice(0, 300); store.set('history', history);
+  }
+}
+
+// ---------- frames ----------
+const thumbCv = document.createElement('canvas'); thumbCv.width = 128; thumbCv.height = 72;
+const thumbCtx = thumbCv.getContext('2d', { willReadFrequently: true });
+const sendCv = document.createElement('canvas');
+function region() {   // zoom to the center, then cut off the right side (same order as the preview)
+  const vw = video.videoWidth, vh = video.videoHeight, z = S.zoom;
+  const sw = vw / z, sh = vh / z;
+  return { sx: (vw - sw) / 2, sy: (vh - sh) / 2, sw: sw * (1 - S.cut / 100), sh };
+}
+function makeThumb() {
+  const r = region();
+  thumbCtx.drawImage(video, r.sx, r.sy, r.sw, r.sh, 0, 0, 128, 72);
+  const d = thumbCtx.getImageData(0, 0, 128, 72).data, g = new Float32Array(128 * 72);
+  for (let i = 0, j = 0; i < d.length; i += 4, j++) g[j] = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+  return g;
+}
+function changedFraction(a, b) {   // share of pixels that clearly changed (catches one new line of text)
+  let n = 0; for (let i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > 25) n++;
+  return n / a.length;
+}
+const bestCv = document.createElement('canvas');
+const sharpCv = document.createElement('canvas'); sharpCv.width = 320; sharpCv.height = 180;
+const sharpCtx = sharpCv.getContext('2d', { willReadFrequently: true });
+function sharpness() {   // edge energy: blurry frames score low
+  const r = region();
+  sharpCtx.drawImage(video, r.sx, r.sy, r.sw, r.sh, 0, 0, 320, 180);
+  const d = sharpCtx.getImageData(0, 0, 320, 180).data; let e = 0;
+  for (let i = 4; i < d.length; i += 4) { const k = d[i + 1] - d[i - 3]; e += k * k; }
+  return e;
+}
+function coarse(t) {     // 32x18 averages: ignores small details, sees big scene changes
+  const o = new Float32Array(32 * 18);
+  for (let y = 0; y < 72; y++) for (let x = 0; x < 128; x++) o[(y >> 2) * 32 + (x >> 2)] += t[y * 128 + x] / 16;
+  return o;
+}
+function meanDiff(a, b) { let s = 0; for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]); return s / a.length; }
+function keepFrame() {   // copy the current view into bestCv at send size
+  const r = region(), k = Math.min(1, SEND_SIZE / Math.max(r.sw, r.sh));
+  bestCv.width = Math.round(r.sw * k); bestCv.height = Math.round(r.sh * k);
+  bestCv.getContext('2d').drawImage(video, r.sx, r.sy, r.sw, r.sh, 0, 0, bestCv.width, bestCv.height);
+}
+function grabJpeg() {
+  const r = region(), k = Math.min(1, SEND_SIZE / Math.max(r.sw, r.sh));
+  sendCv.width = Math.round(r.sw * k); sendCv.height = Math.round(r.sh * k);
+  sendCv.getContext('2d').drawImage(video, r.sx, r.sy, r.sw, r.sh, 0, 0, sendCv.width, sendCv.height);
+  return sendCv.toDataURL('image/jpeg', 0.85).split(',')[1];
+}
+
+// ---------- Claude ----------
+async function callClaude(b64, prompt, signal, onText) {
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST', signal,
+    headers: { 'content-type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01',
+      'anthropic-dangerous-direct-browser-access': 'true' },
+    body: JSON.stringify({ model: S.model, max_tokens: 500, stream: true, messages: [{ role: 'user', content: [
+      { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64 } },
+      { type: 'text', text: prompt }] }] })
+  });
+  if (!res.ok) {
+    let msg = ''; try { msg = (await res.json()).error?.message || ''; } catch {}
+    throw { status: res.status, msg };
+  }
+  const reader = res.body.getReader(), dec = new TextDecoder();
+  let buf = '', text = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+      if (!line.startsWith('data:')) continue;
+      let ev; try { ev = JSON.parse(line.slice(5)); } catch { continue; }
+      if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta') { text += ev.delta.text; onText(text); }
+      else if (ev.type === 'error') throw { status: 529, msg: ev.error?.message || 'Overloaded' };
+    }
+  }
+  return text;
+}
+
+async function send(thumb, now, b64) {
+  lastSentThumb = thumb; lastRequest = now;
+  const ctl = new AbortController(); inflight = ctl;
+  setStatus('thinking');
+  let failed = false;
+  try {
+    const text = await callClaude(b64 || grabJpeg(), buildPrompt(), ctl.signal, t => { if (inflight === ctl) showPartial(t); });
+    if (inflight === ctl) finish(text);
+  } catch (e) {
+    if (inflight !== ctl || e?.name === 'AbortError') return;
+    failed = true; handleError(e);
+  } finally {
+    if (inflight === ctl) { inflight = null; lastDone = Date.now(); if (!failed) setStatus(paused ? 'paused' : 'live'); }
+  }
+}
+function handleError(e) {
+  const s = e?.status;
+  if (s === 401 || s === 403) {
+    setPaused(true); setStatus('error', 'KEY REJECTED');
+    render('', 'Claude rejected the API key. Open Settings and paste it again.', true);
+  } else if (s === 429 || s === 529 || s >= 500) {
+    waitUntil = Date.now() + 8000; setStatus('error', 'BUSY · RETRYING');
+  } else if (s) {
+    waitUntil = Date.now() + 10000; setStatus('error', 'ERROR ' + s);
+    render('', 'Claude said: ' + (e.msg || 'request failed') + ' (trying again in 10 s)', true);
+  } else {
+    waitUntil = Date.now() + 5000; setStatus('error', 'NO CONNECTION');
+  }
+  lastSentThumb = null; lastSentCoarse = null;   // make sure it retries this view
+}
+
+// ---------- the loop (same logic as run() on the Pi) ----------
+function tick() {
+  if (!running || paused || document.hidden || video.readyState < 2 || !video.videoWidth) { prevThumb = null; return; }
+  const now = Date.now();
+  if (now < waitUntil) { prevThumb = null; return; }
+  if (status === 'error') setStatus('live');
+  const thumb = makeThumb();
+  const steady = prevThumb !== null && changedFraction(thumb, prevThumb) < STEADY_FRACTION;
+  prevThumb = thumb;
+  const diff = lastSentThumb ? changedFraction(thumb, lastSentThumb) : 1;
+  const changed = diff > CHANGE_FRACTION, big = diff > BIG_CHANGE;
+  const refresh = !inflight && now - lastRequest >= REFRESH_EVERY;
+
+  if (!steady && !refresh) {
+    if (changed && !inflight) setStatus('moving');
+    if (!movingSince) movingSince = now;
+    if (now - movingSince > 6000) shakyHint();
+    return;
+  }
+  movingSince = 0;
+  if (!inflight && status === 'moving') setStatus('live');
+  const newView = steady && changed && (big || now >= cooldownUntil);
+
+  if (inflight) {   // cancel-and-replace: a new slide beats a stale answer
+    if (steady && big) {
+      inflight.abort(); inflight = null; send(thumb, now);
+      cancels = cancels.filter(t => now - t < 15000).concat(now);   // lots of cancels = shaky hand
+      if (cancels.length >= 3) shakyHint();
+    }
+    return;
+  }
+  if ((newView || refresh) && now - lastRequest >= MIN_GAP) send(thumb, now);
+}
+// ---------- handheld loop ----------
+function handTick() {
+  if (!running || paused || document.hidden || video.readyState < 2 || !video.videoWidth) { best = null; return; }
+  const now = Date.now();
+  if (now < waitUntil) return;
+  if (status === 'error' || status === 'moving') setStatus(inflight ? 'thinking' : 'live');
+  const co = coarse(makeThumb()), sh = sharpness();
+  if (!best || meanDiff(co, best.co) > SCENE_CHANGE) best = { sh: -1, co, since: now };   // new scene: start over
+  if (sh > best.sh) { best.sh = sh; best.co = co; keepFrame(); }                       // keep the sharpest frame
+  const gathered = now - best.since >= HAND_GATHER;
+  const newScene = !lastSentCoarse || meanDiff(co, lastSentCoarse) > SCENE_CHANGE;
+  if (inflight) {   // only a completely different view cancels a running answer
+    if (newScene && gathered) { inflight.abort(); inflight = null; sendBest(now); }
+    return;
+  }
+  if (gathered && (newScene ? now - lastRequest >= 1500 : now - lastDone >= HAND_EVERY)) sendBest(now);
+}
+function sendBest(now) {
+  lastSentCoarse = best.co;
+  const b64 = bestCv.toDataURL('image/jpeg', 0.85).split(',')[1];
+  best = null;
+  send(null, now, b64);
+}
+let cancels = [];
+function shakyHint() { if (hinted || S.hold === 'hand') return; hinted = true; toast('Camera shaky? Pick "In my hand" in Settings', 5000); }
+let tickN = 0;
+setInterval(() => { tickN++; if (S.hold === 'hand') handTick(); else if (tickN % 2 === 0) tick(); }, CHECK_EVERY / 2);
+
+// ---------- camera ----------
+let lensId = store.get('lens', '');
+async function startCam() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  const v = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+  if (lensId) v.deviceId = { exact: lensId }; else v.facingMode = { ideal: facing };
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: v }); }
+  catch (e) {
+    if (!lensId || e.name === 'NotAllowedError') throw e;
+    lensId = ''; store.set('lens', ''); return startCam();   // saved lens is gone: use the default
+  }
+  video.srcObject = stream;
+  await video.play();
+  await setupCameraControls();
+  resetDetect();
+}
+function resetDetect() { prevThumb = null; lastSentThumb = null; lastSentCoarse = null; best = null; }
+async function setupCameraControls() {
+  // Lens picker: iPhones list each back lens (wide, ultra wide, telephoto) as its own camera
+  try {
+    const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput' && d.label);
+    const sel = $('lens'); sel.textContent = '';
+    const add = (value, text) => { const o = document.createElement('option'); o.value = value; o.textContent = text; sel.append(o); };
+    add('', 'Automatic');
+    for (const d of cams) add(d.deviceId, d.label.replace(/\s*\(.*\)$/, ''));
+    sel.value = lensId && cams.some(d => d.deviceId === lensId) ? lensId : '';
+    $('lensWrap').hidden = cams.length < 2;
+  } catch { $('lensWrap').hidden = true; }
+  // Real zoom: Chrome on Android (and any browser that reports it)
+  const track = stream.getVideoTracks()[0];
+  const z = track.getCapabilities ? track.getCapabilities().zoom : null;
+  if (z && z.max > z.min) {
+    const r = $('hwZoom'); r.min = z.min; r.max = z.max; r.step = z.step || 0.1;
+    const want = Math.min(z.max, Math.max(z.min, store.get('camZoom', track.getSettings().zoom || z.min)));
+    r.value = want; await applyZoom(want);
+    $('hwWrap').hidden = false;
+  } else $('hwWrap').hidden = true;
+}
+async function applyZoom(v) {
+  $('hwZoomV').textContent = (+v).toFixed(1) + '×';
+  try { await stream.getVideoTracks()[0].applyConstraints({ advanced: [{ zoom: +v }] }); } catch {}
+}
+video.addEventListener('loadedmetadata', () => cam.style.setProperty('--ar', video.videoWidth / video.videoHeight));
+async function wake() {
+  if (!S.awake || !('wakeLock' in navigator) || document.hidden) return;
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && running) wake(); });
+
+$('goBtn').onclick = async () => {
+  const k = $('keyIn').value.trim();
+  if (!k.startsWith('sk-ant-')) { $('startErr').textContent = 'That doesn\'t look like a Claude API key (it starts with sk-ant-).'; return; }
+  apiKey = k; store.set('key', k);
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+    $('startErr').textContent = 'The camera only works when this page is opened from an https:// address.'; return;
+  }
+  try { await startCam(); }
+  catch (e) {
+    $('startErr').textContent = e.name === 'NotAllowedError'
+      ? 'Camera access was blocked. Allow the camera for this site in your browser settings, then try again.'
+      : 'Couldn\'t start the camera (' + e.name + ').';
+    return;
+  }
+  $('start').hidden = true; running = true; setPaused(true); wake();   // starts paused, like the Pi
+  render('', 'Paused. Tap the camera or Resume when you\'re ready.', true);
+};
+
+// ---------- controls ----------
+function setPaused(p) {
+  paused = p; cam.classList.toggle('paused', p);
+  $('pauseLbl').textContent = p ? 'Resume' : 'Pause';
+  $('pauseIcon').innerHTML = p ? '<path d="M7 5l12 7-12 7z"/>' : '<path d="M8 5v14M16 5v14"/>';
+  if (p) { if (inflight) { inflight.abort(); inflight = null; } setStatus('paused'); }
+  else { prevThumb = null; lastSentThumb = null; lastSentCoarse = null; best = null; lastDone = 0; waitUntil = 0; setStatus('live'); }
+}
+$('pauseBtn').onclick = () => running && setPaused(!paused);
+cam.onclick = () => running && setPaused(!paused);
+$('flipBtn').onclick = async () => {
+  facing = facing === 'environment' ? 'user' : 'environment'; lensId = ''; store.set('lens', '');
+  try { await startCam(); toast(facing === 'user' ? 'Front camera' : 'Back camera'); }
+  catch { toast('Couldn\'t switch cameras'); }
+};
+
+function applySettings(resetTopic) {
+  store.set('settings', S);
+  document.documentElement.style.setProperty('--z', S.zoom);
+  document.documentElement.style.setProperty('--cut', S.cut + '%');
+  $('zoomV').textContent = S.zoom.toFixed(1) + '×'; $('cutV').textContent = S.cut + '%';
+  $('modeLabel').textContent = (S.mode === 'chem' ? (S.style === 'answers' ? 'Chem · answers' : 'Chem slides') : 'Anything')
+ + (S.hold === 'hand' ? ' · Handheld' : '') + (S.model.includes('sonnet') ? ' · Sonnet' : '');
+  $('styleWrap').hidden = S.mode !== 'chem';
+  document.querySelectorAll('.seg').forEach(seg => seg.querySelectorAll('button').forEach(b =>
+    b.setAttribute('aria-pressed', String(S[seg.dataset.key] === b.dataset.v))));
+  if (resetTopic) {
+    lastTopic = '(none yet)'; lastShown = null; lastSentThumb = null; cooldownUntil = 0;
+    best = null; lastSentCoarse = null; lastDone = 0; movingSince = 0;
+    if (inflight) { inflight.abort(); inflight = null; if (!paused) setStatus('live'); }
+    render('', idleText(), true);
+  }
+}
+document.querySelectorAll('.seg').forEach(seg => seg.addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  S[seg.dataset.key] = b.dataset.v; applySettings(true);
+}));
+$('awake').onchange = e => { S.awake = e.target.checked; applySettings(); if (S.awake) wake(); else wakeLock?.release?.(); };
+$('lens').onchange = async e => {
+  lensId = e.target.value; store.set('lens', lensId); if (lensId) facing = 'environment';
+  try { await startCam(); toast('Lens switched'); } catch { toast('Couldn\'t switch lenses'); }
+};
+$('hwZoom').oninput = e => { store.set('camZoom', +e.target.value); applyZoom(e.target.value); resetDetect(); };
+$('zoom').oninput = e => { S.zoom = +e.target.value; applySettings(); lastSentThumb = null; };
+$('cut').oninput = e => { S.cut = +e.target.value; applySettings(); lastSentThumb = null; };
+$('keyIn2').onchange = e => {
+  const k = e.target.value.trim(); if (!k.startsWith('sk-ant-')) { toast('Keys start with sk-ant-'); return; }
+  apiKey = k; store.set('key', k); toast('Key saved');
+  if (status === 'error') { setPaused(false); }
+};
+
+function openSheet(id) {
+  $('back').hidden = false; $(id).hidden = false;
+  if (id === 'history') renderHistory();
+  if (id === 'settings') $('keyIn2').value = apiKey;
+}
+function closeSheets() { $('back').hidden = true; $('settings').hidden = true; $('history').hidden = true; }
+$('setBtn').onclick = () => openSheet('settings');
+$('histBtn').onclick = () => openSheet('history');
+$('back').onclick = closeSheets;
+document.querySelectorAll('[data-close]').forEach(b => b.onclick = closeSheets);
+
+function historyText() { return history.map(h => `[${h.t}]\n${h.topic ? 'Q: ' + h.topic + '\n' : ''}${h.answer}\n`).join('\n'); }
+function renderHistory() {
+  const ul = $('histList'); ul.textContent = '';
+  if (!history.length) { const li = document.createElement('li'); li.textContent = 'Nothing yet. Explanations show up here.'; ul.append(li); return; }
+  for (const h of history) {
+    const li = document.createElement('li'), t = document.createElement('time'), b = document.createElement('b'), p = document.createElement('div');
+    t.textContent = h.t; b.textContent = h.topic || ''; p.textContent = h.answer;
+    li.append(t, b, p); ul.append(li);
+  }
+}
+$('copyAll').onclick = async () => { try { await navigator.clipboard.writeText(historyText()); toast('Copied'); } catch { toast('Copy failed'); } };
+$('dlAll').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([historyText()], { type: 'text/plain' }));
+  a.download = 'explanations.txt'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+};
+$('clrAll').onclick = () => { history = []; store.set('history', history); renderHistory(); toast('Cleared'); };
+
+// ---------- init ----------
+$('keyIn').value = apiKey;
+$('awake').checked = S.awake;
+$('zoom').value = S.zoom; $('cut').value = S.cut;
+applySettings(); render('', idleText(), true); setStatus('paused', 'READY');
+}
+</script>
+</body>
+</html>
